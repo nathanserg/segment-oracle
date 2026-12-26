@@ -116,3 +116,16 @@ def test_top10_scan_continues(app, monkeypatch):
     assert list(app.dataframe[0].value["Rank"]) == [2]  # one row per segment, best rank
     press(app, "Add ticked segments")
     assert any("Tick" in w.value for w in app.warning)
+
+
+def test_accuracy_check_flags_the_misfit(app):
+    def ref(name, seconds):
+        manual = {"name": name, "distance": 1000, "gain": 0, "loss": 0, "pr_seconds": seconds}
+        return storage.new_entry(manual=manual, all_out=True)
+
+    refs = [ref("A", 240), ref("B", 242), ref("C", 238), ref("D", 241), ref("Odd", 480)]
+    storage.save({"references": refs, "targets": [], "conditions": {}})
+    app.run()
+    assert not app.exception
+    assert app.metric[0].label == "Average error"
+    assert "**Odd**" in app.warning[0].value

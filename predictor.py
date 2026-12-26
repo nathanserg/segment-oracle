@@ -5,6 +5,8 @@
 3. Level: log(time) = a + k * log(distance) is fitted to the references. k is
    pulled towards a standard fatigue exponent, so one reference is enough to
    get an answer and more references gradually take over.
+4. Climbs and descents: people are rarely equally good at both, so a climb is
+   predicted mainly from climbs and a descent mainly from descents.
 """
 
 import math
@@ -20,6 +22,11 @@ DOWNHILL_BENEFIT = 0.35  # share of the theoretical downhill saving kept
 MAX_GRADE = 0.45  # range covered by the Minetti study
 STREAM_STEP_M = 30  # altitude is resampled at this step to reduce noise
 Z80 = 1.2816  # 80% interval
+FULL_SLOPE = 0.04  # from this net grade, a segment is fully a climb or a descent
+OPPOSITE_WEIGHT = 0.1  # what a descent counts for when predicting a climb
+MIN_TO_CHECK = 3  # references needed before they can be checked on each other
+MISFIT_ERROR = 0.2  # a misfit is off by at least about 20%...
+MISFIT_SDS = 2  # ...and by this many times the expected spread
 
 # Extra time in percent. Rough starting guesses, editable in the app.
 DEFAULT_CONDITIONS = {"trail": 8.0, "wet": 3.0, "technical": 12.0}
@@ -30,6 +37,7 @@ class Effort:
     flat_distance: float  # metres, flat-equivalent
     seconds: float
     slowdown: float = 1.0  # condition multiplier on the day
+    grade: float = 0.0  # net grade, 0.10 = 10% up
 
 
 @dataclass
@@ -94,30 +102,45 @@ def slowdown(trail, wet, technical, percents=None):
     return result
 
 
-def predict(efforts, target_flat_distance, target_slowdown=1.0):
+def similarity(grade, other):
+    """1 for two climbs or two descents, OPPOSITE_WEIGHT for one of each.
+
+    Flat segments sit halfway, so there is no jump between the groups.
+    """
+
+    def side(g):
+        return max(-1.0, min(1.0, g / FULL_SLOPE))
+
+    return OPPOSITE_WEIGHT ** (abs(side(grade) - side(other)) / 2)
+
+
+def predict(efforts, target_flat_distance, target_slowdown=1.0, target_grade=0.0):
     if not efforts:
         raise ValueError("At least one reference is needed")
     # Centred on the target, so the intercept is the predicted log time.
     x = np.array([math.log(e.flat_distance / target_flat_distance) for e in efforts])
     y = np.array([math.log(e.seconds / e.slowdown) for e in efforts])
-    n = len(efforts)
+    w = np.array([similarity(target_grade, e.grade) for e in efforts])
 
     def fit(variance):
         precision = np.array(
             [
-                [n / variance, x.sum() / variance],
-                [x.sum() / variance, (x**2).sum() / variance + 1 / FATIGUE_SD**2],
+                [w.sum() / variance, (w * x).sum() / variance],
+                [(w * x).sum() / variance, (w * x**2).sum() / variance + 1 / FATIGUE_SD**2],
             ]
         )
         rhs = np.array(
-            [y.sum() / variance, (x * y).sum() / variance + FATIGUE_EXPONENT / FATIGUE_SD**2]
+            [
+                (w * y).sum() / variance,
+                (w * x * y).sum() / variance + FATIGUE_EXPONENT / FATIGUE_SD**2,
+            ]
         )
         covariance = np.linalg.inv(precision)
         return covariance @ rhs, covariance
 
     (a, k), _ = fit(NOISE_SD**2)
-    residuals = float(((y - a - k * x) ** 2).sum())
-    variance = (NOISE_WEIGHT * NOISE_SD**2 + residuals) / (NOISE_WEIGHT + n)
+    residuals = float((w * (y - a - k * x) ** 2).sum())
+    variance = (NOISE_WEIGHT * NOISE_SD**2 + residuals) / (NOISE_WEIGHT + w.sum())
     (a, k), covariance = fit(variance)
 
     log_sd = math.sqrt(covariance[0, 0] + variance)
@@ -129,6 +152,49 @@ def predict(efforts, target_flat_distance, target_slowdown=1.0):
         log_sd=log_sd,
         exponent=float(k),
     )
+
+
+@dataclass
+class Check:
+    predicted: float  # seconds, from the other references only
+    error: float  # 0.10 = predicted 10% slower than reality
+    fits: bool = True
+
+
+def _check_one(efforts, i):
+    """Predict reference i from the others. Returns (prediction, log error)."""
+    e = efforts[i]
+    others = efforts[:i] + efforts[i + 1 :]
+    result = predict(others, e.flat_distance, e.slowdown, e.grade)
+    return result, math.log(result.seconds / e.seconds)
+
+
+def check_references(efforts):
+    """Hide each reference in turn and predict it from the others.
+
+    Misfits are searched one at a time, worst first, because one bad reference
+    also makes the good ones around it look wrong.
+    """
+    if len(efforts) < MIN_TO_CHECK:
+        return []
+    checks = []
+    for i, effort in enumerate(efforts):
+        result, _ = _check_one(efforts, i)
+        checks.append(Check(result.seconds, result.seconds / effort.seconds - 1))
+
+    kept = list(range(len(efforts)))
+    while len(kept) > MIN_TO_CHECK:
+        group = [efforts[i] for i in kept]
+        worst, worst_score = None, 0.0
+        for position in range(len(group)):
+            result, error = _check_one(group, position)
+            score = abs(error) / result.log_sd
+            if abs(error) > MISFIT_ERROR and score > max(MISFIT_SDS, worst_score):
+                worst, worst_score = position, score
+        if worst is None:
+            break
+        checks[kept.pop(worst)].fits = False
+    return checks
 
 
 def parse_time(text):

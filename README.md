@@ -16,6 +16,9 @@ Segments can also be typed in by hand, without Strava.
 - **Hills**: the elevation profile becomes a flat-equivalent distance, using the Minetti energy cost curve with a reduced downhill benefit.
 - **Conditions**: trail, wet and technical each add a percentage, editable in Settings. The defaults are guesses.
 - **Your level**: a fatigue curve is fitted to your references, starting from a standard exponent of 1.07.
+- **Climbs and descents**: a climb is predicted mainly from climbs, a descent mainly from descents.
+
+**My references** also shows an accuracy check: each reference is predicted from the others, and the ones that don't fit are flagged.
 
 The maths is in `predictor.py`.
 

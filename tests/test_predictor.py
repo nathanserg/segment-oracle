@@ -89,3 +89,44 @@ def test_parse_time_rejects(text):
 def test_format_time():
     assert p.format_time(59.7) == "1:00"
     assert p.format_time(3723) == "1:02:03"
+
+
+def test_similarity():
+    assert p.similarity(0.10, 0.25) == 1
+    assert p.similarity(0.10, -0.10) == pytest.approx(p.OPPOSITE_WEIGHT)
+    assert p.OPPOSITE_WEIGHT < p.similarity(0.10, 0) < 1
+
+
+def climbs_and_descents():
+    """Someone with normal fatigue who takes 144 s to climb 600 m, 180 s to descend it."""
+    curve = [(d, (d / 600) ** p.FATIGUE_EXPONENT) for d in (400, 600, 900)]
+    return [p.Effort(d, 144 * c, grade=0.1) for d, c in curve] + [
+        p.Effort(d, 180 * c, grade=-0.1) for d, c in curve
+    ]
+
+
+def test_climbs_are_predicted_from_climbs():
+    refs = climbs_and_descents()
+    assert p.predict(refs, 600, target_grade=0.1).seconds == pytest.approx(144, rel=0.03)
+    assert p.predict(refs, 600, target_grade=-0.1).seconds == pytest.approx(180, rel=0.03)
+
+
+def test_only_descents_give_a_wide_range_for_a_climb():
+    refs = [e for e in climbs_and_descents() if e.grade < 0]
+    climb = p.predict(refs, 600, target_grade=0.1)
+    assert climb.log_sd > 1.5 * p.predict(refs, 600, target_grade=-0.1).log_sd
+
+
+def test_consistent_references_all_fit():
+    checks = p.check_references(climbs_and_descents())
+    assert all(c.fits for c in checks)
+    assert all(abs(c.error) < 0.06 for c in checks)
+
+
+def test_only_the_misfit_is_flagged():
+    refs = climbs_and_descents() + [p.Effort(500, 270, grade=-0.1)]
+    assert [c.fits for c in p.check_references(refs)] == [True] * 6 + [False]
+
+
+def test_check_needs_enough_references():
+    assert p.check_references(climbs_and_descents()[:2]) == []

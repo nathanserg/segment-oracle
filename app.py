@@ -91,7 +91,10 @@ def usable_efforts(references, data):
         (
             segment,
             predictor.Effort(
-                flat_distance_of(segment), segment["pr_seconds"], slowdown_of(entry, data)
+                flat_distance_of(segment),
+                segment["pr_seconds"],
+                slowdown_of(entry, data),
+                steepness_of(segment),
             ),
         )
         for entry, segment, _ in references
@@ -345,6 +348,38 @@ def edit_table(data, kind, resolved):
     st.rerun()
 
 
+# --- ACCURACY ---
+def show_accuracy(efforts):
+    st.subheader("Accuracy check")
+    checks = predictor.check_references([e for _, e in efforts])
+    if not checks:
+        st.info(f"Add at least {predictor.MIN_TO_CHECK} all-out references to see this check.")
+        return
+    typical = sum(abs(c.error) for c in checks) / len(checks)
+    st.metric("Average error", f"{typical:.0%}")
+    st.caption("Each reference is hidden in turn and predicted from the others.")
+
+    misfits = [s["name"] for (s, _), c in zip(efforts, checks) if not c.fits]
+    if misfits:
+        st.warning(
+            f"Doesn't fit your other references: **{', '.join(misfits)}**. Check the "
+            "conditions. If the segment is unusual, such as very twisty, untick **All-out** "
+            "above to leave it out."
+        )
+    rows = [
+        {
+            "Segment": segment["name"],
+            "Grade (%)": round(effort.grade * 100, 1),
+            "Your time": format_time(effort.seconds),
+            "Predicted": format_time(check.predicted),
+            "Error": f"{abs(check.error):.0%} too {'slow' if check.error > 0 else 'fast'}",
+            "Fits": "yes" if check.fits else "⚠️ no",
+        }
+        for (segment, effort), check in zip(efforts, checks)
+    ]
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+
+
 # --- PREDICTIONS ---
 def crown_of(entry, segment, crown_type):
     """The time you typed, else the one Strava gave, else None."""
@@ -374,7 +409,10 @@ def show_predictions(data, targets, efforts):
             st.warning(f"Segment {entry['segment_id']}: {error}")
             continue
         flat = flat_distance_of(segment)
-        result = predictor.predict([e for _, e in efforts], flat, slowdown_of(entry, data))
+        grade = steepness_of(segment)
+        result = predictor.predict(
+            [e for _, e in efforts], flat, slowdown_of(entry, data), grade
+        )
         crown = crown_of(entry, segment, crown_type)
         chance = result.chance_of_beating(crown) if crown else None
         gap = result.seconds - crown if crown else None
@@ -383,8 +421,7 @@ def show_predictions(data, targets, efforts):
         distances = [e.flat_distance for _, e in efforts]
         if not min(distances) / 2 <= flat <= max(distances) * 2:
             notes.append("length")
-        grades = [steepness_of(s) for s, _ in efforts]
-        if not min(grades) - 0.04 <= steepness_of(segment) <= max(grades) + 0.04:
+        if all(abs(e.grade - grade) > 0.05 for _, e in efforts):
             notes.append("steepness")
 
         rows.append(
@@ -505,9 +542,14 @@ with tab_references:
     )
     if references:
         edit_table(data, "references", references)
-        st.caption("Only all-out efforts are used for predictions.")
+        st.caption(
+            "Only all-out efforts are used for predictions. Climbs count most for climbs, "
+            "and descents for descents."
+        )
     with st.expander("Add a reference", expanded=not references):
         add_form(data, "references")
+    if references:
+        show_accuracy(efforts)
 
 with tab_settings:
     show_settings(data)
